@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "../fixtures/auth";
 
 test.describe("Global search", () => {
   test("opening search and typing a query surfaces a matching lesson", async ({ page }) => {

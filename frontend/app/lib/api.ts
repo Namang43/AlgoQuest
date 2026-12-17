@@ -310,24 +310,172 @@ export interface LandingPageContent {
   guarantee: GuaranteeConfig | null;
 }
 
-const AUTH_TOKEN_KEY = "auth_token";
+let inMemoryAccessToken: string | null = null;
+
+export function getAccessToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return inMemoryAccessToken;
+}
+
+export function setAccessToken(token: string | null): void {
+  if (typeof window === "undefined") return;
+  inMemoryAccessToken = token;
+}
+
+const AUTH_CHANNEL_NAME = "algoquest_auth";
+const REFRESH_LOCK_NAME = "algoquest_auth_refresh";
+
+type AuthSyncMessage =
+  | { type: "AUTH_LOGIN"; token: string; user: User }
+  | { type: "AUTH_TOKEN_REFRESHED"; token: string }
+  | { type: "AUTH_LOGOUT" };
+
+let authChannel: BroadcastChannel | null = null;
+
+function getAuthChannel(): BroadcastChannel | null {
+  if (typeof window === "undefined" || typeof BroadcastChannel === "undefined") {
+    return null;
+  }
+  if (!authChannel) {
+    authChannel = new BroadcastChannel(AUTH_CHANNEL_NAME);
+    authChannel.onmessage = (event: MessageEvent<AuthSyncMessage>) => {
+      const msg = event.data;
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "AUTH_LOGIN") {
+        inMemoryAccessToken = msg.token;
+        window.dispatchEvent(new CustomEvent("auth:login", { detail: { user: msg.user } }));
+      } else if (msg.type === "AUTH_TOKEN_REFRESHED") {
+        inMemoryAccessToken = msg.token;
+      } else if (msg.type === "AUTH_LOGOUT") {
+        inMemoryAccessToken = null;
+        window.dispatchEvent(new CustomEvent("auth:logout"));
+      }
+    };
+  }
+  return authChannel;
+}
+
+function broadcastAuthEvent(message: AuthSyncMessage): void {
+  getAuthChannel()?.postMessage(message);
+}
+
+/** Reset internal auth memory/channel state (for unit tests only). */
+export function _resetAuthClientState(): void {
+  inMemoryAccessToken = null;
+  refreshPromise = null;
+  if (authChannel) {
+    authChannel.close();
+    authChannel = null;
+  }
+}
 
 // De-dupes concurrent refresh attempts so multiple simultaneous 401s only
 // trigger one /api/auth/refresh call.
 let refreshPromise: Promise<string> | null = null;
 
-async function refreshAccessToken(): Promise<string> {
+async function performRefreshRequest(): Promise<string> {
+  const url = `${API_BASE_URL}/api/auth/refresh`;
+  const response = await fetch(url, {
+    method: "POST",
+    credentials: "include",
+    headers: {
+      "Content-Type": "application/json",
+      ...apiHeaders(),
+    },
+  });
+
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({ error: "Session refresh failed" }));
+    throw new ApiError(data.error || `HTTP ${response.status}`, response.status, data);
+  }
+
+  const data = (await response.json()) as { token: string };
+  setAccessToken(data.token);
+  broadcastAuthEvent({ type: "AUTH_TOKEN_REFRESHED", token: data.token });
+  return data.token;
+}
+
+async function refreshAccessToken(failedWithToken?: string | null): Promise<string> {
+  if (typeof window === "undefined") {
+    throw new Error("Cannot refresh token during SSR");
+  }
+
+  if (failedWithToken !== undefined && inMemoryAccessToken && inMemoryAccessToken !== failedWithToken) {
+    return inMemoryAccessToken;
+  }
+
   if (!refreshPromise) {
-    refreshPromise = apiFetch<{ token: string }>("/api/auth/refresh", { method: "POST" })
-      .then((r) => {
-        if (typeof window !== "undefined") localStorage.setItem(AUTH_TOKEN_KEY, r.token);
-        return r.token;
-      })
-      .finally(() => {
-        refreshPromise = null;
-      });
+    const run = async (): Promise<string> => {
+      if (typeof navigator !== "undefined" && navigator.locks?.request) {
+        return navigator.locks.request(REFRESH_LOCK_NAME, async () => {
+          if (
+            failedWithToken !== undefined &&
+            inMemoryAccessToken &&
+            inMemoryAccessToken !== failedWithToken
+          ) {
+            return inMemoryAccessToken;
+          }
+          if (failedWithToken === undefined && inMemoryAccessToken) {
+            return inMemoryAccessToken;
+          }
+          return performRefreshRequest();
+        });
+      }
+      return performRefreshRequest();
+    };
+
+    refreshPromise = run().finally(() => {
+      refreshPromise = null;
+    });
   }
   return refreshPromise;
+}
+
+function isRefreshableEndpoint(endpoint: string): boolean {
+  return endpoint === "/api/auth/me" || !endpoint.startsWith("/api/auth/");
+}
+
+async function rawFetchWithAuth(
+  endpoint: string,
+  options?: RequestInit,
+  _retried = false,
+  explicitToken?: string | null,
+  isJson = true,
+): Promise<Response> {
+  const requestToken = explicitToken !== undefined ? explicitToken : getAccessToken();
+  const authHeader: Record<string, string> = requestToken
+    ? { Authorization: `Bearer ${requestToken}` }
+    : {};
+
+  const url = `${API_BASE_URL}${endpoint}`;
+  const response = await fetch(url, {
+    ...options,
+    credentials: "include",
+    headers: {
+      ...(isJson ? { "Content-Type": "application/json" } : {}),
+      ...apiHeaders(),
+      ...authHeader,
+      ...options?.headers,
+    },
+  });
+
+  if (response.status === 401 && !_retried && isRefreshableEndpoint(endpoint)) {
+    try {
+      const newToken = await refreshAccessToken(requestToken);
+      return rawFetchWithAuth(endpoint, options, true, newToken, isJson);
+    } catch {
+      if (typeof window !== "undefined") {
+        setAccessToken(null);
+        if (requestToken) {
+          broadcastAuthEvent({ type: "AUTH_LOGOUT" });
+          window.dispatchEvent(new CustomEvent("auth:logout"));
+        }
+      }
+      // Fall through to the original 401 below.
+    }
+  }
+
+  return response;
 }
 
 /**
@@ -335,46 +483,9 @@ async function refreshAccessToken(): Promise<string> {
  * device-bound refresh-token cookie), and a one-shot silent-refresh retry on 401.
  */
 async function apiFetch<T>(endpoint: string, options?: RequestInit, _retried = false): Promise<T> {
-  // Retrieve token from localStorage if available
-  let authHeader = {};
-  if (typeof window !== "undefined") {
-    const token = localStorage.getItem(AUTH_TOKEN_KEY);
-    if (token) {
-      authHeader = { Authorization: `Bearer ${token}` };
-    }
-  }
-
-  const url = `${API_BASE_URL}${endpoint}`;
-  const response = await fetch(url, {
-    ...options,
-    credentials: "include",
-    headers: {
-      "Content-Type": "application/json",
-      ...apiHeaders(),
-      ...authHeader,
-      ...options?.headers,
-    },
-  });
-
-  if (response.status === 401 && !_retried && !endpoint.startsWith("/api/auth/")) {
-    try {
-      const newToken = await refreshAccessToken();
-      return apiFetch<T>(
-        endpoint,
-        { ...options, headers: { ...options?.headers, Authorization: `Bearer ${newToken}` } },
-        true,
-      );
-    } catch {
-      if (typeof window !== "undefined") {
-        localStorage.removeItem(AUTH_TOKEN_KEY);
-        window.dispatchEvent(new CustomEvent("auth:logout"));
-      }
-      // Fall through to the original 401 below.
-    }
-  }
+  const response = await rawFetchWithAuth(endpoint, options, _retried);
 
   if (!response.ok) {
-
     if (response.status >= 500 || response.status === 429) {
       track(AnalyticsEvent.API_ERROR, { endpoint: endpoint.split("?")[0], status: response.status, method: options?.method ?? "GET" });
     }
@@ -417,6 +528,13 @@ export const api = {
   // Auth methods
 
   /**
+   * Initialize cross-tab auth synchronization channel (SSR-safe).
+   */
+  initAuthSync(): void {
+    getAuthChannel();
+  },
+
+  /**
    * Login with email and password
    */
   async login(
@@ -425,10 +543,13 @@ export const api = {
     deviceUuid: string,
     fingerprintHash: string,
   ): Promise<AuthResponse> {
-    return apiFetch<AuthResponse>("/api/auth/login", {
+    const res = await apiFetch<AuthResponse>("/api/auth/login", {
       method: "POST",
       body: JSON.stringify({ email, password, device_uuid: deviceUuid, fingerprint_hash: fingerprintHash }),
     });
+    setAccessToken(res.token);
+    broadcastAuthEvent({ type: "AUTH_LOGIN", token: res.token, user: res.user });
+    return res;
   },
 
   /**
@@ -442,19 +563,23 @@ export const api = {
     deviceUuid: string,
     fingerprintHash: string,
   ): Promise<AuthResponse> {
-    return apiFetch<AuthResponse>("/api/auth/signup", {
+    const res = await apiFetch<AuthResponse>("/api/auth/signup", {
       method: "POST",
       body: JSON.stringify({
         name, email, phone, password, device_uuid: deviceUuid, fingerprint_hash: fingerprintHash,
       }),
     });
+    setAccessToken(res.token);
+    broadcastAuthEvent({ type: "AUTH_LOGIN", token: res.token, user: res.user });
+    return res;
   },
 
   /**
    * Mint a new access token from the HttpOnly device refresh-token cookie.
    */
   async refreshToken(): Promise<{ token: string }> {
-    return apiFetch<{ token: string }>("/api/auth/refresh", { method: "POST" });
+    const token = await refreshAccessToken();
+    return { token };
   },
 
   /**
@@ -482,24 +607,45 @@ export const api = {
    * Logout the current user
    */
   async logout(): Promise<{ success: boolean }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    return apiFetch<{ success: boolean }>("/api/auth/logout", {
-      method: "POST",
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    try {
+      const response = await rawFetchWithAuth("/api/auth/logout", { method: "POST" });
+      if (response.status === 401) {
+        const fallback = await fetch(`${API_BASE_URL}/api/auth/logout`, {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...apiHeaders(),
+          },
+        });
+        if (!fallback.ok) {
+          throw new ApiError(`HTTP ${fallback.status}`, fallback.status);
+        }
+        return fallback.json();
+      }
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({ error: "Logout failed" }));
+        throw new ApiError(data.error || `HTTP ${response.status}`, response.status, data);
+      }
+      return response.json();
+    } finally {
+      setAccessToken(null);
+      broadcastAuthEvent({ type: "AUTH_LOGOUT" });
+    }
   },
 
   /**
-   * Get current authenticated user
+   * Get current authenticated user (rehydrates access token from HttpOnly refresh cookie if needed)
    */
   async getCurrentUser(): Promise<{ user: User }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) {
+    if (typeof window === "undefined") {
       throw new Error("Not authenticated");
     }
-    return apiFetch<{ user: User }>("/api/auth/me", {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    getAuthChannel();
+    if (!getAccessToken()) {
+      await refreshAccessToken();
+    }
+    return apiFetch<{ user: User }>("/api/auth/me");
   },
 
   // Enrollment methods
@@ -508,25 +654,15 @@ export const api = {
    * Get current user's enrollments
    */
   async getEnrollments(): Promise<EnrollmentsResponse> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) {
-      throw new Error("Not authenticated");
-    }
-    return apiFetch<EnrollmentsResponse>("/api/enrollments", {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    return apiFetch<EnrollmentsResponse>("/api/enrollments");
   },
 
   /**
    * Check if user is enrolled in a cohort
    */
   async checkEnrollment(cohortId: string): Promise<EnrollmentCheckResponse> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
     return apiFetch<EnrollmentCheckResponse>(
       `/api/enrollments/check?cohortId=${encodeURIComponent(cohortId)}`,
-      {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      }
     );
   },
 
@@ -534,13 +670,7 @@ export const api = {
    * Get current user's batch enrollments
    */
   async getMyBatches(): Promise<BatchEnrollment[]> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) {
-      throw new Error("Not authenticated");
-    }
-    return apiFetch<BatchEnrollment[]>("/api/batches/my", {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    return apiFetch<BatchEnrollment[]>("/api/batches/my");
   },
 
   /**
@@ -550,31 +680,20 @@ export const api = {
     cohortId: string;
     cohortSlug: string;
   }): Promise<{ enrollment: Enrollment }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) {
-      throw new Error("Not authenticated");
-    }
     return apiFetch<{ enrollment: Enrollment }>("/api/enrollments", {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
       body: JSON.stringify(data),
     });
   },
 
 
   async getCurriculum(cohortSlug: string): Promise<CurriculumResponse> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    return apiFetch<CurriculumResponse>(`/api/curriculum/${cohortSlug}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    return apiFetch<CurriculumResponse>(`/api/curriculum/${cohortSlug}`);
   },
 
 
   async getLesson(cohortSlug: string, lessonId: number): Promise<{ lesson: CurriculumLesson }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    return apiFetch<{ lesson: CurriculumLesson }>(`/api/curriculum/${cohortSlug}/lesson/${lessonId}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    return apiFetch<{ lesson: CurriculumLesson }>(`/api/curriculum/${cohortSlug}/lesson/${lessonId}`);
   },
 
 
@@ -632,12 +751,15 @@ export const api = {
     deviceUuid: string,
     fingerprintHash: string,
   ): Promise<AuthResponse> {
-    return apiFetch<AuthResponse>("/api/auth/otp/verify", {
+    const res = await apiFetch<AuthResponse>("/api/auth/otp/verify", {
       method: "POST",
       body: JSON.stringify({
         email, otp, device_uuid: deviceUuid, fingerprint_hash: fingerprintHash,
       }),
     });
+    setAccessToken(res.token);
+    broadcastAuthEvent({ type: "AUTH_LOGIN", token: res.token, user: res.user });
+    return res;
   },
 
   async submitMCQ(
@@ -647,17 +769,12 @@ export const api = {
     selectedAnswer: number,
     correctAnswer: number,
     totalQuestions: number,
-
   ): Promise<{ correct: boolean; correctAnswer: number; explanation: string }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
-
     const correct = selectedAnswer === correctAnswer;
     const score = correct ? 1 : 0;
     // Record the attempt so quiz_master badge can be tracked
     await apiFetch(`/api/progress/lesson/${lessonId}/mcq`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
       body: JSON.stringify({ score, total: 1 }),
     }).catch(() => {
       // Non-blocking — badge tracking failure shouldn't break the MCQ UX
@@ -675,11 +792,8 @@ export const api = {
     score: number,
     total: number,
   ): Promise<void> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
     await apiFetch(`/api/progress/lesson/${lessonId}/mcq`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
       body: JSON.stringify({ score, total }),
     });
   },
@@ -688,12 +802,10 @@ export const api = {
     _cohortSlug: string,
     lessonId: number,
   ): Promise<{ score: number; total: number; attemptedAt: string } | null> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) return null;
+    if (!getAccessToken()) return null;
     try {
       return await apiFetch<{ score: number; total: number; attemptedAt: string }>(
         `/api/progress/lesson/${lessonId}/mcq`,
-        { headers: { Authorization: `Bearer ${token}` } },
       );
     } catch {
       // Endpoint not yet implemented on backend — fail silently
@@ -702,21 +814,13 @@ export const api = {
   },
 
   async fetchProfile(): Promise<ProfileData> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
-    return apiFetch<ProfileData>("/api/profile", {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    return apiFetch<ProfileData>("/api/profile");
   },
 
   async getContinueLearning(
     cohortSlug: string,
   ): Promise<{ nextLessonId: number | null; progressPercent: number }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
-    return apiFetch(`/api/progress/${cohortSlug}/continue-learning`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    return apiFetch(`/api/progress/${cohortSlug}/continue-learning`);
   },
 
   async updateProfile(data: Partial<{
@@ -728,56 +832,33 @@ export const api = {
     location: string;
     websiteUrl: string;
   }>): Promise<{ user: ProfileUser }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
     return apiFetch<{ user: ProfileUser }>("/api/profile", {
       method: "PATCH",
-      headers: { Authorization: `Bearer ${token}` },
       body: JSON.stringify(data),
     });
   },
 
   async updateLessonCompletion(
-  lessonId: number,
-  completed: boolean
-) {
-  const token =
-    typeof window !== "undefined"
-      ? localStorage.getItem("auth_token")
-      : null;
-
-  if (!token) {
-    throw new Error("Not authenticated");
-  }
-
-  return apiFetch(
-    `/api/progress/lesson/${lessonId}/complete`,
-    {
-      method: "PATCH",
-      headers: {
-        Authorization: `Bearer ${token}`,
+    lessonId: number,
+    completed: boolean,
+  ) {
+    return apiFetch(
+      `/api/progress/lesson/${lessonId}/complete`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          completed,
+        }),
       },
-      body: JSON.stringify({
-        completed,
-      }),
-    }
-  );
-},
+    );
+  },
 
   async getCalendarEvents(cohortSlug: string): Promise<CalendarEventsResponse> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
-    return apiFetch<CalendarEventsResponse>(`/api/curriculum/${cohortSlug}/calendar`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    return apiFetch<CalendarEventsResponse>(`/api/curriculum/${cohortSlug}/calendar`);
   },
 
   async getKnowledgeBase(cohortSlug: string): Promise<KnowledgeBaseResponse> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
-    return apiFetch<KnowledgeBaseResponse>(`/api/knowledge-base/${cohortSlug}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    return apiFetch<KnowledgeBaseResponse>(`/api/knowledge-base/${cohortSlug}`);
   },
 
   async logSecurityEvent(data: {
@@ -786,11 +867,9 @@ export const api = {
     cohort_slug?: string;
     metadata?: Record<string, unknown>;
   }): Promise<void> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) return;
+    if (!getAccessToken()) return;
     await apiFetch<{ logged: boolean }>("/api/security/log", {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
       body: JSON.stringify(data),
     });
   },
@@ -798,44 +877,28 @@ export const api = {
   // ── Showcase ──────────────────────────────────────────────────────────────
 
   async getShowcaseProjects(cohortSlug?: string): Promise<{ projects: ShowcaseProject[] }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
     const query = cohortSlug ? `?cohort=${cohortSlug}` : "";
-    return apiFetch<{ projects: ShowcaseProject[] }>(`/api/showcase/${query}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    return apiFetch<{ projects: ShowcaseProject[] }>(`/api/showcase/${query}`);
   },
 
   async getShowcaseProject(id: number): Promise<{ project: ShowcaseProject }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    return apiFetch<{ project: ShowcaseProject }>(`/api/showcase/${id}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    return apiFetch<{ project: ShowcaseProject }>(`/api/showcase/${id}`);
   },
 
   async submitShowcaseProject(data: ShowcaseSubmitData): Promise<{ message: string; id: number }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
     return apiFetch<{ message: string; id: number }>("/api/showcase/submit", {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
       body: JSON.stringify(data),
     });
   },
 
   async getMyShowcaseSubmission(): Promise<{ submission: MyShowcaseSubmission | null }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
-    return apiFetch<{ submission: MyShowcaseSubmission | null }>("/api/showcase/my-submission", {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    return apiFetch<{ submission: MyShowcaseSubmission | null }>("/api/showcase/my-submission");
   },
 
   async addShowcaseFeedback(projectId: number, content: string): Promise<{ feedback: ShowcaseFeedback }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
     return apiFetch<{ feedback: ShowcaseFeedback }>(`/api/showcase/${projectId}/feedback`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
       body: JSON.stringify({ content }),
     });
   },
@@ -886,11 +949,13 @@ export const api = {
 
   /** Download an attachment with the auth header (plain <a href> can't send the bearer token). */
   async downloadCtfFile(slug: string, challengeId: number, file: { id: number; name: string }): Promise<void> {
-    const token = typeof window !== "undefined" ? localStorage.getItem(AUTH_TOKEN_KEY) : null;
-    const res = await fetch(`${API_BASE_URL}/api/ctf/events/${slug}/challenges/${challengeId}/files/${file.id}`, {
-      credentials: "include",
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    const res = await rawFetchWithAuth(
+      `/api/ctf/events/${slug}/challenges/${challengeId}/files/${file.id}`,
+      undefined,
+      false,
+      undefined,
+      false,
+    );
     if (!res.ok) throw new ApiError("Download failed", res.status);
     const url = URL.createObjectURL(await res.blob());
     const a = document.createElement("a");
@@ -901,24 +966,7 @@ export const api = {
   },
 
   async getLessonChecklist(lessonId: number): Promise<LessonChecklist> {
-    const token =
-      typeof window !== "undefined"
-        ? localStorage.getItem("auth_token")
-        : null;
-
-    if (!token) {
-      throw new Error("Not authenticated");
-    }
-
-    return apiFetch<LessonChecklist>(
-      `/api/progress/lesson/${lessonId}/checklist`,
-      {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      }
-    );
+    return apiFetch<LessonChecklist>(`/api/progress/lesson/${lessonId}/checklist`);
   },
 
   async updateLessonChecklist(
@@ -926,45 +974,25 @@ export const api = {
     type: "video" | "notes" | "mcq" | "assignment",
     completed: boolean,
   ): Promise<LessonChecklist> {
-
-    const token =
-      typeof window !== "undefined"
-        ? localStorage.getItem("auth_token")
-        : null;
-
-    if (!token) {
-      throw new Error("Not authenticated");
-    }
-
     return apiFetch<LessonChecklist>(
       `/api/progress/lesson/${lessonId}/checklist`,
       {
         method: "PATCH",
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
         body: JSON.stringify({
           type,
           completed,
         }),
-      }
+      },
     );
   },
 
   async getBookmarks(): Promise<{ bookmarks: BookmarkedLesson[] }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
-    return apiFetch<{ bookmarks: BookmarkedLesson[] }>("/api/progress/bookmarks", {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    return apiFetch<{ bookmarks: BookmarkedLesson[] }>("/api/progress/bookmarks");
   },
 
   async toggleBookmark(lessonId: number): Promise<{ isBookmarked: boolean }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
     return apiFetch<{ isBookmarked: boolean }>(`/api/progress/lesson/${lessonId}/bookmark`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
     });
   },
 
@@ -974,166 +1002,117 @@ export const api = {
   async getLeaderboard(
     cohortSlug: string,
     page = 1,
-    perPage = 20
+    perPage = 20,
   ): Promise<LeaderboardResponse> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
     return apiFetch<LeaderboardResponse>(
       `/api/cohorts/${cohortSlug}/leaderboard?page=${page}&per_page=${perPage}`,
-      { headers: { Authorization: `Bearer ${token}` } }
     );
   },
   // ── Video Notes ──────────────────────────────────────────────────────────
 
   async getLessonNotes(cohortSlug: string, lessonId: number): Promise<{ notes: VideoNote[] }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
-    return apiFetch<{ notes: VideoNote[] }>(`/api/curriculum/${cohortSlug}/lesson/${lessonId}/notes`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    return apiFetch<{ notes: VideoNote[] }>(`/api/curriculum/${cohortSlug}/lesson/${lessonId}/notes`);
   },
 
   async createLessonNote(cohortSlug: string, lessonId: number, content: string, timestamp: number): Promise<{ note: VideoNote }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
     return apiFetch<{ note: VideoNote }>(`/api/curriculum/${cohortSlug}/lesson/${lessonId}/notes`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
       body: JSON.stringify({ content, timestamp }),
     });
   },
 
   async deleteLessonNote(cohortSlug: string, lessonId: number, noteId: number): Promise<void> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
     await apiFetch<void>(`/api/curriculum/${cohortSlug}/lesson/${lessonId}/notes/${noteId}`, {
       method: "DELETE",
-      headers: { Authorization: `Bearer ${token}` },
     });
   },
 
   async getNotesDiary(cohortSlug: string): Promise<{ notes: VideoNote[] }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
-    return apiFetch<{ notes: VideoNote[] }>(`/api/curriculum/${cohortSlug}/notes`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    return apiFetch<{ notes: VideoNote[] }>(`/api/curriculum/${cohortSlug}/notes`);
   },
 
   // ── Discussion / Lecture Thread ───────────────────────────────────────────
 
   async getDiscussion(cohortSlug: string, lessonId: number): Promise<{ posts: LessonPost[] }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
-    return apiFetch<{ posts: LessonPost[] }>(`/api/curriculum/${cohortSlug}/lesson/${lessonId}/discussion`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    return apiFetch<{ posts: LessonPost[] }>(`/api/curriculum/${cohortSlug}/lesson/${lessonId}/discussion`);
   },
 
   async createPost(cohortSlug: string, lessonId: number, content: string): Promise<{ post: LessonPost }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
     return apiFetch<{ post: LessonPost }>(`/api/curriculum/${cohortSlug}/lesson/${lessonId}/discussion`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
       body: JSON.stringify({ content }),
     });
   },
 
   async deletePost(cohortSlug: string, lessonId: number, postId: number): Promise<void> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
     await apiFetch<void>(`/api/curriculum/${cohortSlug}/lesson/${lessonId}/discussion/${postId}`, {
       method: "DELETE",
-      headers: { Authorization: `Bearer ${token}` },
     });
   },
 
   async createReply(cohortSlug: string, lessonId: number, postId: number, content: string): Promise<{ reply: LessonReply }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
     return apiFetch<{ reply: LessonReply }>(`/api/curriculum/${cohortSlug}/lesson/${lessonId}/discussion/${postId}/reply`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
       body: JSON.stringify({ content }),
     });
   },
 
   async deleteReply(cohortSlug: string, lessonId: number, postId: number, replyId: number): Promise<void> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
     await apiFetch<void>(`/api/curriculum/${cohortSlug}/lesson/${lessonId}/discussion/${postId}/reply/${replyId}`, {
       method: "DELETE",
-      headers: { Authorization: `Bearer ${token}` },
     });
   },
 
   async upvotePost(cohortSlug: string, lessonId: number, postId: number): Promise<{ upvoted: boolean; upvoteCount: number }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
     return apiFetch<{ upvoted: boolean; upvoteCount: number }>(`/api/curriculum/${cohortSlug}/lesson/${lessonId}/discussion/${postId}/upvote`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
     });
   },
 
   async editPost(cohortSlug: string, lessonId: number, postId: number, content: string): Promise<{ post: LessonPost }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
     return apiFetch<{ post: LessonPost }>(
       `/api/curriculum/${cohortSlug}/lesson/${lessonId}/discussion/${postId}`,
       {
         method: "PATCH",
-        headers: { Authorization: `Bearer ${token}` },
         body: JSON.stringify({ content }),
-      }
+      },
     );
   },
 
   async editReply(cohortSlug: string, lessonId: number, postId: number, replyId: number, content: string): Promise<{ reply: LessonReply }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
     return apiFetch<{ reply: LessonReply }>(
       `/api/curriculum/${cohortSlug}/lesson/${lessonId}/discussion/${postId}/reply/${replyId}`,
       {
         method: "PATCH",
-        headers: { Authorization: `Bearer ${token}` },
         body: JSON.stringify({ content }),
-      }
+      },
     );
   },
 
   async getRecentLessons(): Promise<any[]> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) return [];
+    if (!getAccessToken()) return [];
     try {
-      return await apiFetch<any[]>("/api/progress/recent-lessons", {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      return await apiFetch<any[]>("/api/progress/recent-lessons");
     } catch {
       return [];
     }
   },
 
   async syncRecentLesson(lessonId: number, cohortSlug: string): Promise<void> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) return;
+    if (!getAccessToken()) return;
     try {
       await apiFetch("/api/progress/recent-lessons", {
         method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
         body: JSON.stringify({ lessonId, cohortSlug }),
       });
     } catch {
       // Fail silently for background sync
     }
   },
+
   async generateFlashcards(lessonId: number): Promise<{ flashcards: Flashcard[] }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
     return apiFetch<{ flashcards: Flashcard[] }>(`/api/curriculum/lessons/${lessonId}/generate-flashcards`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
     });
   },
 
@@ -1142,11 +1121,8 @@ export const api = {
    * Answers/explanations remain hidden on backend until student submits.
    */
   async generateQuiz(lessonId: number): Promise<{ questions: GeneratedQuizQuestion[] }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
     return apiFetch<{ questions: GeneratedQuizQuestion[] }>(`/api/curriculum/lessons/${lessonId}/generate-quiz`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
     });
   },
 
@@ -1155,21 +1131,16 @@ export const api = {
    * Returns final score, percentage, correct answer choices, and explanations.
    */
   async evaluateQuiz(lessonId: number, answers: { question_id: number; selected_index: number }[]): Promise<QuizEvaluationResult> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) throw new Error("Not authenticated");
     return apiFetch<QuizEvaluationResult>(`/api/curriculum/lessons/${lessonId}/evaluate-quiz`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
       body: JSON.stringify({ answers }),
     });
   },
 
   async syncVideoDuration(cohortSlug: string, lessonId: number, durationSeconds: number): Promise<{ lessonId: number; estimatedDurationSeconds: number }> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-    if (!token) return { lessonId, estimatedDurationSeconds: durationSeconds };
+    if (!getAccessToken()) return { lessonId, estimatedDurationSeconds: durationSeconds };
     return apiFetch<{ lessonId: number; estimatedDurationSeconds: number }>(`/api/curriculum/${cohortSlug}/lesson/${lessonId}/sync-duration`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
       body: JSON.stringify({ duration_seconds: durationSeconds }),
     });
   },

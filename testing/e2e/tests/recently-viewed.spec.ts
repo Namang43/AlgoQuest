@@ -1,13 +1,7 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "../fixtures/auth";
 
 const COHORT_SLUG = process.env.TEST_COHORT_SLUG || "system-design";
 const API_BASE = process.env.API_BASE_URL || "http://localhost:8000";
-
-// Helper: get auth token from browser localStorage
-async function getToken(page: import("@playwright/test").Page) {
-  await page.goto("/dashboard");
-  return page.evaluate(() => localStorage.getItem("auth_token"));
-}
 
 // Helper: get curriculum and return first lesson of a given type
 async function getLessonByType(
@@ -25,14 +19,13 @@ async function getLessonByType(
 }
 
 test.describe("Recently viewed lessons", () => {
-  test("recording a lesson view surfaces it on the dashboard", async ({ page, request }) => {
-    const token = await getToken(page);
-    const lesson = await getLessonByType(request, token!, "video");
+  test("recording a lesson view surfaces it on the dashboard", async ({ page, request, authToken }) => {
+    const lesson = await getLessonByType(request, authToken, "video");
     expect(lesson, "No video lesson — run: python manage.py create_test_user").toBeTruthy();
 
     // POST /api/progress/recent-lessons records the view
     const res = await request.post(`${API_BASE}/api/progress/recent-lessons`, {
-      headers: { Authorization: `Bearer ${token}` },
+      headers: { Authorization: `Bearer ${authToken}` },
       data: { lessonId: lesson.id, cohortSlug: COHORT_SLUG },
     });
     expect(res.status()).toBeLessThan(300);
@@ -43,18 +36,17 @@ test.describe("Recently viewed lessons", () => {
     await expect(page.getByText(lesson.title)).toBeVisible({ timeout: 15000 });
   });
 
-  test("recent-lessons API reflects the recorded view", async ({ page, request }) => {
-    const token = await getToken(page);
-    const lesson = await getLessonByType(request, token!, "video");
+  test("recent-lessons API reflects the recorded view", async ({ request, authToken }) => {
+    const lesson = await getLessonByType(request, authToken, "video");
     expect(lesson, "No video lesson — run: python manage.py create_test_user").toBeTruthy();
 
     await request.post(`${API_BASE}/api/progress/recent-lessons`, {
-      headers: { Authorization: `Bearer ${token}` },
+      headers: { Authorization: `Bearer ${authToken}` },
       data: { lessonId: lesson.id, cohortSlug: COHORT_SLUG },
     });
 
     const getRes = await request.get(`${API_BASE}/api/progress/recent-lessons`, {
-      headers: { Authorization: `Bearer ${token}` },
+      headers: { Authorization: `Bearer ${authToken}` },
     });
     expect(getRes.status()).toBeLessThan(300);
 

@@ -1,12 +1,7 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "../fixtures/auth";
 
 const COHORT_SLUG = process.env.TEST_COHORT_SLUG || "system-design";
 const API_BASE = process.env.API_BASE_URL || "http://localhost:8000";
-
-async function getToken(page: import("@playwright/test").Page) {
-  await page.goto("/dashboard");
-  return page.evaluate(() => localStorage.getItem("auth_token"));
-}
 
 test.describe("Leaderboard — enrolled user", () => {
   test("leaderboard page loads without redirecting to signin", async ({ page }) => {
@@ -19,14 +14,12 @@ test.describe("Leaderboard — enrolled user", () => {
   });
 
   test("current user's leaderboard entry is present in the API response", async ({
-    page,
     request,
+    authToken,
   }) => {
-    const token = await getToken(page);
-
     const res = await request.get(
       `${API_BASE}/api/cohorts/${COHORT_SLUG}/leaderboard?page=1&per_page=50`,
-      { headers: { Authorization: `Bearer ${token}` } }
+      { headers: { Authorization: `Bearer ${authToken}` } }
     );
     expect(res.status()).toBeLessThan(500);
     expect(res.ok()).toBeTruthy();

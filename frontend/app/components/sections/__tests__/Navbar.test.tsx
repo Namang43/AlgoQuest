@@ -94,7 +94,6 @@ describe("Navbar", () => {
 
   it("shows UserMenu when authenticated", async () => {
     vi.mocked(api.getCurrentUser).mockResolvedValue({ user: mockUser });
-    localStorage.setItem("auth_token", "tok");
     render(<Wrapper />);
     await waitFor(() =>
       expect(screen.getByTestId("user-menu")).toBeInTheDocument()

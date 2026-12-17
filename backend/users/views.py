@@ -175,16 +175,33 @@ def login_view(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([AllowAny])
 def logout_view(request):
-    """Logout the user: revoke the presented device refresh token and clear its cookie."""
-    raw_refresh = request.COOKIES.get(settings.DEVICE_REFRESH_COOKIE_NAME)
-    if raw_refresh:
-        DeviceRefreshToken.objects.filter(
-            token_hash=hash_token(raw_refresh), user=request.user, revoked_at__isnull=True
-        ).update(revoked_at=timezone.now())
+    """Logout the user: revoke the presented device refresh token and clear its cookie.
 
-    track(events.USER_LOGGED_OUT, user=request.user, request=request)
+    AllowAny so logout still revokes the HttpOnly refresh cookie even if the
+    caller's in-memory access token has already expired or been cleared.
+    """
+    raw_refresh = request.COOKIES.get(settings.DEVICE_REFRESH_COOKIE_NAME)
+    user = request.user if (request.user and request.user.is_authenticated) else None
+
+    if user is not None:
+        if raw_refresh:
+            DeviceRefreshToken.objects.filter(
+                token_hash=hash_token(raw_refresh), user=user, revoked_at__isnull=True
+            ).update(revoked_at=timezone.now())
+        track(events.USER_LOGGED_OUT, user=user, request=request)
+    elif raw_refresh:
+        token_row = (
+            DeviceRefreshToken.objects.select_related('user')
+            .filter(token_hash=hash_token(raw_refresh), revoked_at__isnull=True)
+            .first()
+        )
+        if token_row is not None:
+            token_row.revoked_at = timezone.now()
+            token_row.save(update_fields=['revoked_at'])
+            track(events.USER_LOGGED_OUT, user=token_row.user, request=request)
+
     response = Response({'success': True})
     clear_refresh_cookie(response)
     return response

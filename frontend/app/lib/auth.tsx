@@ -4,7 +4,7 @@ import { createContext, useContext, useState, useEffect, useCallback, type React
 import { api, type User } from "~/lib/api";
 import { getDeviceIdentity } from "~/lib/device";
 
-const AUTH_TOKEN_KEY = "auth_token";
+const RECENT_LESSONS_STORAGE_KEY = "algoquest_recent_lessons_v1";
 
 export interface AuthContextValue {
   user: User | null;
@@ -23,49 +23,70 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
-  // Check for existing session on mount
+  // Rehydrate session on mount via HttpOnly refresh cookie (no token in localStorage)
   useEffect(() => {
-    const checkAuth = async () => {
-      const token = localStorage.getItem(AUTH_TOKEN_KEY);
-      if (!token) {
-        setIsLoading(false);
-        return;
-      }
+    let cancelled = false;
+    api.initAuthSync?.();
 
+    const checkAuth = async () => {
       try {
         const response = await api.getCurrentUser();
-        setUser(response.user);
-      } catch (error) {
-        // Token is invalid or expired
-        localStorage.removeItem(AUTH_TOKEN_KEY);
+        if (!cancelled) {
+          setUser(response.user);
+        }
+      } catch {
+        if (!cancelled) {
+          setUser(null);
+        }
       } finally {
-        setIsLoading(false);
+        if (!cancelled) {
+          setIsLoading(false);
+        }
       }
     };
 
     checkAuth();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  // The api.ts fetch interceptor dispatches this when a silent token refresh
-  // fails (expired/revoked/reused refresh cookie) — force the user back to
-  // a logged-out state without an import cycle between api.ts and this module.
+  // Sync auth state from api.ts (silent refresh failure or BroadcastChannel cross-tab sync)
   useEffect(() => {
-    const handleForcedLogout = () => setUser(null);
+    const handleForcedLogout = () => {
+      try {
+        localStorage.removeItem(RECENT_LESSONS_STORAGE_KEY);
+      } catch {
+        // Ignore storage errors
+      }
+      setUser(null);
+    };
+
+    const handleSyncedLogin = (event: Event) => {
+      const detail = (event as CustomEvent<{ user?: User }>).detail;
+      if (detail?.user) {
+        setUser(detail.user);
+        setIsLoading(false);
+      }
+    };
+
     window.addEventListener("auth:logout", handleForcedLogout);
-    return () => window.removeEventListener("auth:logout", handleForcedLogout);
+    window.addEventListener("auth:login", handleSyncedLogin);
+    return () => {
+      window.removeEventListener("auth:logout", handleForcedLogout);
+      window.removeEventListener("auth:login", handleSyncedLogin);
+    };
   }, []);
 
   const login = useCallback(async (email: string, password: string) => {
     const { deviceUuid, fingerprintHash } = await getDeviceIdentity();
     const response = await api.login(email, password, deviceUuid, fingerprintHash);
-    localStorage.setItem(AUTH_TOKEN_KEY, response.token);
     setUser(response.user);
   }, []);
 
   const signup = useCallback(async (name: string, email: string, phone: string, password: string) => {
     const { deviceUuid, fingerprintHash } = await getDeviceIdentity();
     const response = await api.signup(name, email, phone, password, deviceUuid, fingerprintHash);
-    localStorage.setItem(AUTH_TOKEN_KEY, response.token);
     setUser(response.user);
   }, []);
 
@@ -76,18 +97,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const loginWithOtp = useCallback(async (email: string, otp: string) => {
     const { deviceUuid, fingerprintHash } = await getDeviceIdentity();
     const response = await api.verifyLoginOtp(email, otp, deviceUuid, fingerprintHash);
-    localStorage.setItem(AUTH_TOKEN_KEY, response.token);
     setUser(response.user);
   }, []);
 
   const logout = useCallback(async () => {
     try {
       await api.logout();
-    } catch (error) {
+    } catch {
       // Ignore logout errors - we'll clear local state anyway
     } finally {
-      localStorage.removeItem(AUTH_TOKEN_KEY);
-      localStorage.removeItem("algoquest_recent_lessons_v1");
+      try {
+        localStorage.removeItem(RECENT_LESSONS_STORAGE_KEY);
+      } catch {
+        // Ignore storage errors
+      }
       setUser(null);
     }
   }, []);

@@ -234,6 +234,19 @@ class DeviceBindingEndToEndTests(TestCase):
         token_row.refresh_from_db()
         self.assertFalse(token_row.is_valid())
 
+    def test_logout_with_cookie_only_revokes_refresh_token(self):
+        self._login(DEVICE_A)
+        raw_refresh = self.client.cookies['refresh_token'].value
+        token_row = DeviceRefreshToken.objects.get(token_hash=hash_token(raw_refresh))
+        self.assertTrue(token_row.is_valid())
+
+        self.client.credentials()  # No Bearer header (e.g. expired/cleared in-memory token)
+        logout_res = self.client.post(reverse('logout'), {}, format='json')
+        self.assertEqual(logout_res.status_code, 200)
+
+        token_row.refresh_from_db()
+        self.assertFalse(token_row.is_valid())
+
     def test_full_transfer_request_and_admin_approval_cycle(self):
         self._login(DEVICE_A)
         self.client.cookies.clear()

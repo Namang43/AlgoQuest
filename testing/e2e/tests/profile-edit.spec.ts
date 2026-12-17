@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "../fixtures/auth";
 
 test.describe("Profile editing", () => {
   test("updating bio reflects the new value after save", async ({ page }) => {

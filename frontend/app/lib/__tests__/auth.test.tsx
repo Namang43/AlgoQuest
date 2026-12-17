@@ -6,6 +6,7 @@ import { AuthProvider, useAuth } from "~/lib/auth";
 // Mock dependencies
 vi.mock("~/lib/api", () => ({
   api: {
+    initAuthSync: vi.fn(),
     getCurrentUser: vi.fn(),
     login: vi.fn(),
     signup: vi.fn(),
@@ -43,44 +44,37 @@ function AuthConsumer() {
 describe("AuthProvider / useAuth", () => {
   beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
     vi.clearAllMocks();
   });
 
-  it("starts in loading state, then settles to unauthenticated (no token)", async () => {
-    vi.mocked(api.getCurrentUser).mockResolvedValue({ user: mockUser });
+  it("starts in loading state, then settles to unauthenticated when rehydration fails", async () => {
+    vi.mocked(api.getCurrentUser).mockRejectedValue(new Error("No refresh cookie"));
     render(<AuthProvider><AuthConsumer /></AuthProvider>);
-    // No token in localStorage so getCurrentUser should not be called
     await waitFor(() =>
       expect(screen.getByTestId("loading").textContent).toBe("false")
     );
+    expect(api.getCurrentUser).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId("auth").textContent).toBe("false");
     expect(screen.getByTestId("user").textContent).toBe("none");
-    expect(api.getCurrentUser).not.toHaveBeenCalled();
+    expect(localStorage.getItem("auth_token")).toBeNull();
+    expect(sessionStorage.getItem("auth_token")).toBeNull();
   });
 
-  it("restores session from localStorage token on mount", async () => {
-    localStorage.setItem("auth_token", "existing-token");
+  it("restores session via refresh cookie / getCurrentUser on mount without localStorage token", async () => {
     vi.mocked(api.getCurrentUser).mockResolvedValue({ user: mockUser });
     render(<AuthProvider><AuthConsumer /></AuthProvider>);
     await waitFor(() =>
       expect(screen.getByTestId("auth").textContent).toBe("true")
     );
     expect(screen.getByTestId("user").textContent).toBe("test@example.com");
-  });
-
-  it("clears token if getCurrentUser fails", async () => {
-    localStorage.setItem("auth_token", "bad-token");
-    vi.mocked(api.getCurrentUser).mockRejectedValue(new Error("Unauthorized"));
-    render(<AuthProvider><AuthConsumer /></AuthProvider>);
-    await waitFor(() =>
-      expect(screen.getByTestId("loading").textContent).toBe("false")
-    );
-    expect(screen.getByTestId("auth").textContent).toBe("false");
     expect(localStorage.getItem("auth_token")).toBeNull();
+    expect(sessionStorage.getItem("auth_token")).toBeNull();
   });
 
-  it("sets user on successful login", async () => {
+  it("sets user on successful login without storing token in web storage", async () => {
     const user = userEvent.setup();
+    vi.mocked(api.getCurrentUser).mockRejectedValue(new Error("Unauthenticated"));
     vi.mocked(api.login).mockResolvedValue({ user: mockUser, token: "new-token" });
     render(<AuthProvider><AuthConsumer /></AuthProvider>);
     await waitFor(() =>
@@ -90,11 +84,13 @@ describe("AuthProvider / useAuth", () => {
     await waitFor(() =>
       expect(screen.getByTestId("auth").textContent).toBe("true")
     );
-    expect(localStorage.getItem("auth_token")).toBe("new-token");
+    expect(localStorage.getItem("auth_token")).toBeNull();
+    expect(sessionStorage.getItem("auth_token")).toBeNull();
   });
 
-  it("sets user on successful signup", async () => {
+  it("sets user on successful signup without storing token in web storage", async () => {
     const user = userEvent.setup();
+    vi.mocked(api.getCurrentUser).mockRejectedValue(new Error("Unauthenticated"));
     vi.mocked(api.signup).mockResolvedValue({ user: mockUser, token: "signup-token" });
     render(<AuthProvider><AuthConsumer /></AuthProvider>);
     await waitFor(() =>
@@ -104,12 +100,12 @@ describe("AuthProvider / useAuth", () => {
     await waitFor(() =>
       expect(screen.getByTestId("auth").textContent).toBe("true")
     );
-    expect(localStorage.getItem("auth_token")).toBe("signup-token");
+    expect(localStorage.getItem("auth_token")).toBeNull();
+    expect(sessionStorage.getItem("auth_token")).toBeNull();
   });
 
   it("clears user on logout", async () => {
     const user = userEvent.setup();
-    localStorage.setItem("auth_token", "some-token");
     vi.mocked(api.getCurrentUser).mockResolvedValue({ user: mockUser });
     vi.mocked(api.logout).mockResolvedValue({ success: true });
     render(<AuthProvider><AuthConsumer /></AuthProvider>);
@@ -125,7 +121,6 @@ describe("AuthProvider / useAuth", () => {
 
   it("clears user even if logout API throws", async () => {
     const user = userEvent.setup();
-    localStorage.setItem("auth_token", "some-token");
     vi.mocked(api.getCurrentUser).mockResolvedValue({ user: mockUser });
     vi.mocked(api.logout).mockRejectedValue(new Error("Server error"));
     render(<AuthProvider><AuthConsumer /></AuthProvider>);
@@ -133,6 +128,26 @@ describe("AuthProvider / useAuth", () => {
       expect(screen.getByTestId("auth").textContent).toBe("true")
     );
     await user.click(screen.getByRole("button", { name: "Logout" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("auth").textContent).toBe("false")
+    );
+  });
+
+  it("reacts to cross-tab auth:login and auth:logout events", async () => {
+    vi.mocked(api.getCurrentUser).mockRejectedValue(new Error("Unauthenticated"));
+    render(<AuthProvider><AuthConsumer /></AuthProvider>);
+    await waitFor(() =>
+      expect(screen.getByTestId("loading").textContent).toBe("false")
+    );
+    expect(screen.getByTestId("auth").textContent).toBe("false");
+
+    window.dispatchEvent(new CustomEvent("auth:login", { detail: { user: mockUser } }));
+    await waitFor(() =>
+      expect(screen.getByTestId("auth").textContent).toBe("true")
+    );
+    expect(screen.getByTestId("user").textContent).toBe("test@example.com");
+
+    window.dispatchEvent(new CustomEvent("auth:logout"));
     await waitFor(() =>
       expect(screen.getByTestId("auth").textContent).toBe("false")
     );

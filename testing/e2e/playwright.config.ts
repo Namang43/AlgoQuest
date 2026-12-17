@@ -22,7 +22,6 @@ export default defineConfig({
       name: "chromium",
       use: {
         ...devices["Desktop Chrome"],
-        storageState: path.join(__dirname, "fixtures/auth-state.json"),
       },
       dependencies: ["setup"],
     },

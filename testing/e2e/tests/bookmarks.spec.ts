@@ -1,12 +1,7 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "../fixtures/auth";
 
 const COHORT_SLUG = process.env.TEST_COHORT_SLUG || "system-design";
 const API_BASE = process.env.API_BASE_URL || "http://localhost:8000";
-
-async function getToken(page: import("@playwright/test").Page) {
-  await page.goto("/dashboard");
-  return page.evaluate(() => localStorage.getItem("auth_token"));
-}
 
 async function getLessonByType(
   request: import("@playwright/test").APIRequestContext,
@@ -40,14 +35,13 @@ test.describe("Lesson bookmarks", () => {
   // they don't race each other's state.
   test.describe.configure({ mode: "serial" });
 
-  test("bookmarking a lesson shows it on the bookmarks page", async ({ page, request }) => {
-    const token = await getToken(page);
-    const lesson = await getLessonByType(request, token!, "video");
+  test("bookmarking a lesson shows it on the bookmarks page", async ({ page, request, authToken }) => {
+    const lesson = await getLessonByType(request, authToken, "video");
     expect(lesson, "No video lesson — run: python manage.py create_test_user").toBeTruthy();
 
-    let isBookmarked = await toggleBookmark(request, token!, lesson.id);
+    let isBookmarked = await toggleBookmark(request, authToken, lesson.id);
     if (!isBookmarked) {
-      isBookmarked = await toggleBookmark(request, token!, lesson.id);
+      isBookmarked = await toggleBookmark(request, authToken, lesson.id);
     }
     expect(isBookmarked).toBe(true);
 
@@ -56,21 +50,20 @@ test.describe("Lesson bookmarks", () => {
     await expect(page.getByText(lesson.title).first()).toBeVisible({ timeout: 12000 });
 
     // cleanup
-    await toggleBookmark(request, token!, lesson.id);
+    await toggleBookmark(request, authToken, lesson.id);
   });
 
-  test("un-bookmarking a lesson removes it from the bookmarks page", async ({ page, request }) => {
-    const token = await getToken(page);
-    const lesson = await getLessonByType(request, token!, "video");
+  test("un-bookmarking a lesson removes it from the bookmarks page", async ({ page, request, authToken }) => {
+    const lesson = await getLessonByType(request, authToken, "video");
     expect(lesson, "No video lesson — run: python manage.py create_test_user").toBeTruthy();
 
-    let isBookmarked = await toggleBookmark(request, token!, lesson.id);
+    let isBookmarked = await toggleBookmark(request, authToken, lesson.id);
     if (!isBookmarked) {
-      isBookmarked = await toggleBookmark(request, token!, lesson.id);
+      isBookmarked = await toggleBookmark(request, authToken, lesson.id);
     }
     expect(isBookmarked).toBe(true);
 
-    isBookmarked = await toggleBookmark(request, token!, lesson.id);
+    isBookmarked = await toggleBookmark(request, authToken, lesson.id);
     expect(isBookmarked).toBe(false);
 
     await page.goto(`/cohort/${COHORT_SLUG}/bookmarks`);

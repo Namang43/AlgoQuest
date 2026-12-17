@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "../fixtures/auth";
 
 test.describe("Dashboard", () => {
   test("loads and shows enrolled cohort card", async ({ page }) => {
@@ -9,10 +9,8 @@ test.describe("Dashboard", () => {
     await expect(page.getByText(/System Design Cohort/i).first()).toBeVisible({ timeout: 15000 });
   });
 
-  test("unauthenticated access redirects to signin", async ({ page }) => {
-    // Navigate to home first so localStorage is accessible
-    await page.goto("/");
-    await page.evaluate(() => localStorage.removeItem("auth_token"));
+  test("unauthenticated access redirects to signin", async ({ page, context }) => {
+    await context.clearCookies();
     await page.goto("/dashboard");
     await expect(page).toHaveURL(/signin/, { timeout: 10000 });
   });

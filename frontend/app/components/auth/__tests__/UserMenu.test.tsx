@@ -70,12 +70,10 @@ function Wrapper({
   initialPath?: string;
   user?: typeof mockUser | null;
 }) {
-  // Seed auth token so AuthProvider picks up the mock user
+  // Seed mock response so AuthProvider picks up the mock user
   if (user) {
-    localStorage.setItem("auth_token", "fake-token");
     vi.mocked(api.getCurrentUser).mockResolvedValue({ user });
   } else {
-    localStorage.removeItem("auth_token");
     vi.mocked(api.getCurrentUser).mockRejectedValue(new Error("No token"));
   }
 
@@ -255,7 +253,6 @@ describe("UserMenu", () => {
   it("renders avatar image when user has avatar", async () => {
     const userWithAvatar = { ...mockUser, avatar: "https://example.com/avatar.jpg" };
     vi.mocked(api.getCurrentUser).mockResolvedValue({ user: userWithAvatar });
-    localStorage.setItem("auth_token", "fake-token");
     render(
       <MemoryRouter>
         <ToastProvider>

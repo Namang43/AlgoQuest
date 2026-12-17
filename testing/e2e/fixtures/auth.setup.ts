@@ -30,6 +30,14 @@ setup("authenticate as enrolled user", async ({ page }) => {
     );
   }
 
-  await page.context().storageState({ path: authFile });
-  console.log(`✓ Auth state saved to ${authFile}`);
+  const state = await page.context().storageState({ path: authFile });
+  const hasRefreshCookie = state.cookies.some((c) => c.name === "refresh_token");
+  expect(hasRefreshCookie, "Expected HttpOnly refresh_token cookie after signin").toBe(true);
+  const storedAuthToken = await page.evaluate(() => ({
+    ls: localStorage.getItem("auth_token"),
+    ss: sessionStorage.getItem("auth_token"),
+  }));
+  expect(storedAuthToken.ls).toBeNull();
+  expect(storedAuthToken.ss).toBeNull();
+  console.log(`✓ Auth state verified and saved to ${authFile}`);
 });

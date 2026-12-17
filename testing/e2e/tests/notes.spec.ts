@@ -1,13 +1,7 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "../fixtures/auth";
 
 const COHORT_SLUG = process.env.TEST_COHORT_SLUG || "system-design";
 const API_BASE = process.env.API_BASE_URL || "http://localhost:8000";
-
-// Helper: get auth token from browser localStorage
-async function getToken(page: import("@playwright/test").Page) {
-  await page.goto("/dashboard");
-  return page.evaluate(() => localStorage.getItem("auth_token"));
-}
 
 // Helper: get curriculum and return the first published lesson found
 async function getFirstLesson(
@@ -22,9 +16,8 @@ async function getFirstLesson(
 }
 
 test.describe("Lesson notes diary", () => {
-  test("note created via API appears on the notes diary page", async ({ page, request }) => {
-    const token = await getToken(page);
-    const lesson = await getFirstLesson(request, token!);
+  test("note created via API appears on the notes diary page", async ({ page, request, authToken }) => {
+    const lesson = await getFirstLesson(request, authToken);
     expect(lesson, "No lesson found — run: python manage.py create_test_user").toBeTruthy();
 
     const noteContent = `e2e note ${Date.now()}`;
@@ -32,7 +25,7 @@ test.describe("Lesson notes diary", () => {
     const createRes = await request.post(
       `${API_BASE}/api/curriculum/${COHORT_SLUG}/lesson/${lesson.id}/notes`,
       {
-        headers: { Authorization: `Bearer ${token}` },
+        headers: { Authorization: `Bearer ${authToken}` },
         data: { content: noteContent, timestamp: 12 },
       }
     );
@@ -47,7 +40,7 @@ test.describe("Lesson notes diary", () => {
     // Clean up so repeated runs don't pile up notes
     await request.delete(
       `${API_BASE}/api/curriculum/${COHORT_SLUG}/lesson/${lesson.id}/notes/${note.id}`,
-      { headers: { Authorization: `Bearer ${token}` } }
+      { headers: { Authorization: `Bearer ${authToken}` } }
     );
   });
 
@@ -59,9 +52,8 @@ test.describe("Lesson notes diary", () => {
 });
 
 test.describe("Lecture thread discussion", () => {
-  test("discussion post created via API appears in the lecture thread", async ({ page, request }) => {
-    const token = await getToken(page);
-    const lesson = await getFirstLesson(request, token!);
+  test("discussion post created via API appears in the lecture thread", async ({ page, request, authToken }) => {
+    const lesson = await getFirstLesson(request, authToken);
     expect(lesson, "No lesson found — run: python manage.py create_test_user").toBeTruthy();
 
     const postContent = `e2e discussion post ${Date.now()}`;
@@ -69,7 +61,7 @@ test.describe("Lecture thread discussion", () => {
     const createRes = await request.post(
       `${API_BASE}/api/curriculum/${COHORT_SLUG}/lesson/${lesson.id}/discussion`,
       {
-        headers: { Authorization: `Bearer ${token}` },
+        headers: { Authorization: `Bearer ${authToken}` },
         data: { content: postContent },
       }
     );
@@ -85,7 +77,7 @@ test.describe("Lecture thread discussion", () => {
     // Clean up so repeated runs don't pile up posts
     await request.delete(
       `${API_BASE}/api/curriculum/${COHORT_SLUG}/lesson/${lesson.id}/discussion/${post.id}`,
-      { headers: { Authorization: `Bearer ${token}` } }
+      { headers: { Authorization: `Bearer ${authToken}` } }
     );
   });
 });

@@ -1,13 +1,7 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "../fixtures/auth";
 
 const COHORT_SLUG = process.env.TEST_COHORT_SLUG || "system-design";
 const API_BASE = process.env.API_BASE_URL || "http://localhost:8000";
-
-// Helper: get auth token from browser localStorage
-async function getToken(page: import("@playwright/test").Page) {
-  await page.goto("/dashboard");
-  return page.evaluate(() => localStorage.getItem("auth_token"));
-}
 
 async function getCurriculum(
   request: import("@playwright/test").APIRequestContext,
@@ -52,9 +46,9 @@ test.describe("Roadmap — enrolled user", () => {
   test("selecting a module then a lesson from the roadmap jumps into that lesson", async ({
     page,
     request,
+    authToken,
   }) => {
-    const token = await getToken(page);
-    const data = await getCurriculum(request, token!);
+    const data = await getCurriculum(request, authToken);
     const modules = data?.modules ?? [];
     expect(
       modules.length,

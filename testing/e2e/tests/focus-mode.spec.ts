@@ -1,13 +1,7 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "../fixtures/auth";
 
 const COHORT_SLUG = process.env.TEST_COHORT_SLUG || "system-design";
 const API_BASE = process.env.API_BASE_URL || "http://localhost:8000";
-
-// Helper: get auth token from browser localStorage
-async function getToken(page: import("@playwright/test").Page) {
-  await page.goto("/dashboard");
-  return page.evaluate(() => localStorage.getItem("auth_token"));
-}
 
 // Helper: get curriculum and return the first lesson's id
 async function getFirstLessonId(
@@ -35,9 +29,9 @@ test.describe("Course player — focus mode", () => {
   test("entering focus mode hides the top navigation and shows the exit control", async ({
     page,
     request,
+    authToken,
   }) => {
-    const token = await getToken(page);
-    const lessonId = await getFirstLessonId(request, token!);
+    const lessonId = await getFirstLessonId(request, authToken);
     expect(lessonId, "No lesson — run: python manage.py create_test_user").toBeTruthy();
 
     await page.goto(`/cohort/${COHORT_SLUG}/curriculum?lesson=${lessonId}`);
@@ -56,9 +50,8 @@ test.describe("Course player — focus mode", () => {
     });
   });
 
-  test("exiting focus mode restores the top navigation", async ({ page, request }) => {
-    const token = await getToken(page);
-    const lessonId = await getFirstLessonId(request, token!);
+  test("exiting focus mode restores the top navigation", async ({ page, request, authToken }) => {
+    const lessonId = await getFirstLessonId(request, authToken);
     expect(lessonId, "No lesson — run: python manage.py create_test_user").toBeTruthy();
 
     await page.goto(`/cohort/${COHORT_SLUG}/curriculum?lesson=${lessonId}`);

@@ -1,13 +1,7 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "../fixtures/auth";
 
 const COHORT_SLUG = process.env.TEST_COHORT_SLUG || "system-design";
 const API_BASE = process.env.API_BASE_URL || "http://localhost:8000";
-
-// Helper: get auth token from browser localStorage
-async function getToken(page: import("@playwright/test").Page) {
-  await page.goto("/dashboard");
-  return page.evaluate(() => localStorage.getItem("auth_token"));
-}
 
 // Helper: get curriculum and return the first lesson found
 async function getFirstLesson(
@@ -66,9 +60,8 @@ const MOCK_EVALUATION = {
 };
 
 test.describe("AI Quiz Generator", () => {
-  test("generating a quiz mocks the AI call and renders the questions", async ({ page, request }) => {
-    const token = await getToken(page);
-    const lesson = await getFirstLesson(request, token!);
+  test("generating a quiz mocks the AI call and renders the questions", async ({ page, request, authToken }) => {
+    const lesson = await getFirstLesson(request, authToken);
     expect(lesson, "No lesson found — run: python manage.py create_test_user").toBeTruthy();
 
     let generateCalled = false;
